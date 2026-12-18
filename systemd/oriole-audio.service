@@ -1,0 +1,15 @@
+[Unit]
+Description=Pixel 6: bring up the AoC audio and the CS35L41 speaker DSP
+# Start late; the script waits for the sound card itself.
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/oriole-audio/oriole-audio
+RemainAfterExit=yes
+# Never block the boot: a failure is not critical (no sound).
+TimeoutStartSec=30
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

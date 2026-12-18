@@ -1,0 +1,162 @@
+#!/bin/sh
+# Pixel 6 (E.2): bring up the AoC audio and the speaker DSP of the CS35L41.
+# Started by oriole-audio.service. Idempotent: if the sound card is already there,
+# only the mixer is set (the AoC firmware is not loaded again, so the running
+# chain is not reset).
+#
+# Speaker: loads Google's CSPL protection/tuning firmware into the CS35L41 DSPs (top and bottom each have
+# their own tuning), applies the factory calibration and then sets Android's gain 17.
+# Firmware: package firmware-google-oriole-audio.
+set -u
+AOC=/sys/devices/platform/19000000.aoc
+
+if [ ! -e /proc/asound/card0/id ]; then
+	# Modules (not all are loaded automatically; without mailbox_wc
+	# the AoC probe is deferred with -517)
+	for m in trusty-core trusty-log trusty-virtio trusty-ipc gsa_aoc mailbox_wc \
+	         aoc_core aoc_alsa_dev; do
+		modprobe "$m" 2>/dev/null || true
+	done
+	# Load the AoC firmware -> "did become online with N services". The AoC driver creates
+	# "firmware" only after the (often deferred) probe - wait up to 10 s for it
+	# (2026-12-15: checked 50 ms too early, firmware never loaded, no sound card).
+	i=0
+	while [ ! -e "$AOC/firmware" ] && [ "$i" -lt 20 ]; do
+		sleep 0.5; i=$((i + 1))
+	done
+	[ -e "$AOC/firmware" ] && echo aoc.bin > "$AOC/firmware" 2>/dev/null || true
+	# wait for the sound card (at most ~15 s)
+	i=0
+	while [ ! -e /proc/asound/card0/id ] && [ "$i" -lt 30 ]; do
+		sleep 0.5; i=$((i + 1))
+	done
+fi
+
+if [ ! -e /proc/asound/card0/id ]; then
+	echo "oriole-audio: AoC sound card did not appear" >&2
+	exit 1
+fi
+
+# PulseAudio sees the card only when the amplifiers are ready (91-oriole-pulse.rules): like Android's
+# HAL, calibrate first, then play. A PCM opened earlier starts the DSPs without calibration.
+release() {
+	[ -e /run/oriole-audio-ready ] && return
+	: > /run/oriole-audio-ready
+	udevadm trigger --action=change /sys/class/sound/card0
+}
+trap release EXIT
+trap 'exit 1' TERM
+
+set_c() { amixer -c0 cset name="$1" "$2" >/dev/null 2>&1; }
+
+# Data path AoC -> CS35L41 (TDM_0), DSP input of the top amplifier on ASPRX1
+set_c 'TDM_0_RX Mixer EP1'  1
+set_c 'L DSP RX1 Source'    1
+# Like Android's mixer_paths.xml: sound through the amplifiers' protection/tuning DSP (CSPL) instead of
+# bypassing it (driver default ASP), both DSP inputs from the same channel. Measured 2026-12-15:
+# distortion at 1 kHz 1.5 instead of 4.9 %, at 440 Hz ~16 instead of ~19 %, about 3 dB quieter
+set_c 'L PCM Source' DSP
+set_c 'R PCM Source' DSP
+set_c 'L DSP RX2 Source' ASPRX1
+# TDM like Android: four slots of 32 bits. With the driver default S16_LE the slot width of the amplifiers was 16 bits,
+# so the slot of the right channel was off.
+set_c 'TDM_0_RX Format' S32_LE
+set_c 'TDM_0_RX Chan' Four
+# Top left, bottom right channel. From kernel r316 like Android: swap the slots at the bottom. Older kernels do not know this,
+# ASPRX2 is the same slot there. Up to device r57 both played only the left channel (2026-12-17).
+if set_c 'R ASPRX1 Slot Position' 1; then
+	set_c 'R ASPRX2 Slot Position' 0
+	set_c 'R DSP RX1 Source' ASPRX1
+	set_c 'R DSP RX2 Source' ASPRX1
+else
+	set_c 'R DSP RX1 Source' ASPRX2
+	set_c 'R DSP RX2 Source' ASPRX2
+fi
+# Android's "DRE DRE Switch": less idle noise, level unchanged
+set_c 'L DRE Switch' 1
+set_c 'R DRE Switch' 1
+
+# Speaker DSP: firmware variant "Protection" (9) and preload on -> CSPL loads. Top (L) and
+# bottom (R) have their own tunings (Android DT: cirrus,tuning-has-prefix); from kernel r303 the driver
+# requests them itself (cirrus,subsystem-id, files cirrus/...-google-oriole-{l,r}.bin).
+set_c 'L DSP1 Preload Switch' 0
+set_c 'R DSP1 Preload Switch' 0
+set_c 'L DSP1 Firmware'     9
+set_c 'R DSP1 Firmware'     9
+set_c 'L DSP1 Preload Switch' 1
+set_c 'R DSP1 Preload Switch' 1
+# Loading runs in the background: wait for the CAL controls, the tuning follows after that
+i=0
+while [ "$i" -lt 25 ]; do
+	amixer -c0 cget name='L DSP1 Protection cd CAL_R' >/dev/null 2>&1 &&
+	amixer -c0 cget name='R DSP1 Protection cd CAL_R' >/dev/null 2>&1 && break
+	sleep 0.2; i=$((i + 1))
+done
+sleep 1
+
+# Factory calibration (persist/audio/speaker.cal) like Android's audio_spk_35l41.so: six u32 per amplifier
+# (cal_r, status, checksum = cal_r + status, ambient, amp_pcm_gain, digital_pcm_gain), top first;
+# write CAL_* most significant byte first, play silence, CAL_SET_STATUS 2 = accepted.
+# Android's gain (17) only if the calibration of both amplifiers is confirmed, else 10.
+CAL=/var/lib/oriole/lautsprecher.cal
+if [ ! -s "$CAL" ] && [ -e /dev/disk/by-partlabel/persist ]; then
+	m=$(mktemp -d)
+	if mount -o ro,noload /dev/disk/by-partlabel/persist "$m"; then
+		mkdir -p /var/lib/oriole
+		cp "$m"/audio/speaker.cal "$CAL.neu" && mv "$CAL.neu" "$CAL"
+		umount "$m"
+	fi
+	rmdir "$m" 2>/dev/null
+fi
+be() { printf '0x%02x,0x%02x,0x%02x,0x%02x' $(($1 >> 24 & 255)) $(($1 >> 16 & 255)) $(($1 >> 8 & 255)) $(($1 & 255)); }
+cal_c() { set_c "$1 DSP1 Protection cd CAL_R" "$(be "$2")"
+	set_c "$1 DSP1 Protection cd CAL_STATUS" "$(be "$3")"
+	set_c "$1 DSP1 Protection cd CAL_CHECKSUM" "$(be "$4")"
+	set_c "$1 DSP1 Protection cd CAL_AMBIENT" "$(be "$5")"; }
+cal_ok() { amixer -c0 cget name="$1 DSP1 Protection cd CAL_SET_STATUS" 2>/dev/null | grep -q 'values=0x00,0x00,0x00,0x02'; }
+# Old kernel (before r303): the bottom amplifier would run with the top tuning -> stay at 10
+tuning_ok() { for f in /sys/bus/spi/drivers/cs35l41/spi*/of_node/cirrus,subsystem-id; do [ -e "$f" ] && return 0; done; return 1; }
+gain=10
+cal_note='without factory calibration'
+if [ "$(stat -c %s "$CAL" 2>/dev/null)" = 48 ]; then
+	set -- $(od -An -v -tu4 "$CAL")
+	if [ $# -eq 12 ] && [ "$1" -gt 0 ] && [ "$2" -eq 1 ] && [ "$3" -eq $(($1 + $2)) ] &&
+	   [ "$7" -gt 0 ] && [ "$8" -eq 1 ] && [ "$9" -eq $(($7 + $8)) ]; then
+		cal_c L "$1" "$2" "$3" "$4"
+		cal_c R "$7" "$8" "$9" "${10}"
+		aplay -q -D hw:0,0 -f S16_LE -r 48000 -c 2 --period-size=480 --buffer-size=1920 \
+			-d 2 /dev/zero 2>/dev/null &
+		silence=$!
+		i=0
+		while [ "$i" -lt 8 ]; do
+			sleep 0.2; i=$((i + 1))
+			if cal_ok L && cal_ok R; then
+				cal_note='factory calibration applied'
+				[ "$5" -le 17 ] && [ "${11}" -le 17 ] && tuning_ok && gain=$5
+				break
+			fi
+		done
+		kill "$silence" 2>/dev/null; wait
+	fi
+fi
+
+# Microphone (E.2b): Android's recording route audio-recordC (mixer_paths.xml) - a pure selection,
+# the AoC binds only when PCM 8 (EP1 capture) is opened; PulseAudio source "microphone"
+set_c 'EP1 TX Mixer INTERNAL_MIC_TX' 1
+# Android's input device "handset-mic" (mixer_paths.xml): spatial processing on, three
+# microphones (bottom, back, top), DC blocker; "handset-mic-post": recording
+# level 22 dB - takes effect only in the running stream, the driver sends it again after
+# every recording start from kernel r301 (like Android's -post path)
+set_c 'Mic Spatial Module Enable' 1
+set_c 'BUILDIN MIC ID CAPTURE LIST' 0,1,2,-1
+set_c 'MIC DC Blocker' 1
+set_c 'MIC Record Soft Gain (dB)' 22
+
+set_c 'L Analog PCM Volume' "$gain"
+set_c 'R Analog PCM Volume' "$gain"
+# Limit the coil current of the boost converter like Android's path "speaker" (from kernel r318; r316 and r317
+# fell back to 3.5 A every time the amplifier woke up).
+set_c 'L Boost Peak Current Limit' 1.70A
+set_c 'R Boost Peak Current Limit' 1.90A
+
+echo "oriole-audio: AoC audio and speaker DSP active ($cal_note, gain $gain)."

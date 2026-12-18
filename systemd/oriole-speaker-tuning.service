@@ -1,0 +1,20 @@
+[Unit]
+Description=Pixel 6: speaker tuning (Waves MaxxAudio in the AoC)
+# After=multi-user.target must be spelled out here because oriole-audio.service has it too (otherwise an ordering loop)
+After=multi-user.target oriole-audio.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/oriole-audio/oriole-speaker-tuning service
+Restart=on-failure
+RestartSec=10
+ProtectSystem=strict
+# /run/user must stay reachable (volume state of PulseAudio)
+ProtectHome=read-only
+PrivateTmp=true
+PrivateNetwork=true
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

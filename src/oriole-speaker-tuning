@@ -1,0 +1,300 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""oriole-speaker-tuning: Android's "Waves MaxxAudio" speaker tuning (Pixel 6, as root).
+
+  oriole-speaker-tuning service        send whenever a playback channel is opened (oriole-speaker-tuning.service)
+  oriole-speaker-tuning once [VOLUME [ROTATION [DEVICE [MODE [bypass]]]]]
+
+The Waves module runs in the AoC firmware (block 16 = speaker, component 2) but does nothing without coefficients and
+forgets them as soon as the channel closes. Android computes them with audio_waves_aoc.so from waves_preset.mps and sends
+them whenever the speaker is switched on and whenever the volume changes. Here the same library computes them in a small
+bionic environment (waves.c); this file does the sending. Protocol: aoc_tuning_set_get_bulk_data (Android HAL) and
+aoc-interface-gs101.h. Description: docs/e/2026-12-17-lautsprecher-waves.md in the main project.
+"""
+import ctypes
+import glob
+import os
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from voice_tuning import control_channel  # noqa: E402
+
+ANDROID_ROOT = os.environ.get("ORIOLE_AUDIO_ANDROID", "/usr/lib/oriole-audio/android")
+SINK = "alsa_output.platform-sound-aoc.speaker"
+MUSIC, CALL = "pcmC0D0p", "pcmC0D4p"	# PulseAudio; voice channel EP5 (gespraech.py)
+EARPIECE, SPEAKER = 1, 2			# output device like Android (AUDIO_DEVICE_OUT_*)
+RING = 0x4000
+IN_CLOSE, IN_OPEN = 0x18, 0x20
+NOBODY = 65534
+
+
+def compute(volume, rotation, device, mode, *rest):
+	def confine():
+		os.chroot(ANDROID_ROOT)
+		os.chdir("/")
+		os.setgroups([])
+		os.setresgid(NOBODY, NOBODY, NOBODY)
+		os.setresuid(NOBODY, NOBODY, NOBODY)
+	r = subprocess.run(["/waves", "%.4f" % volume, str(rotation), str(device), str(mode), *rest],
+			   stdin=subprocess.DEVNULL, capture_output=True, timeout=10, preexec_fn=confine, env={})
+	if r.returncode or not 0 < len(r.stdout) <= RING:
+		raise OSError("waves: rc=%d, %d bytes: %s" % (r.returncode, len(r.stdout), r.stderr.decode(errors="replace")[-200:]))
+	return r.stdout
+
+
+def send(data, counter=[0]):
+	"""CMD_AUDIO_OUTPUT_SET_GET_PARAM_BULK: data into the ring, command to the control channel, wait for the status"""
+	channel = {}
+	try:
+		channel["output_tuning"] = control_channel()
+		for n, m in (("bulk_tx", os.O_WRONLY), ("bulk_rx", os.O_RDONLY)):
+			channel[n] = os.open("/dev/acd-audio_" + n, m | os.O_NONBLOCK | os.O_CLOEXEC)
+		control = channel["output_tuning"]
+		for fd in (control, channel["bulk_rx"]):		# discard old answers like the HAL
+			try:
+				while os.read(fd, RING):
+					pass
+			except BlockingIOError:
+				pass
+		if os.write(channel["bulk_tx"], data.ljust(RING, b"\0")) != RING:
+			raise OSError("ring does not accept the data")
+		counter[0] = (counter[0] + 1) & 0xff
+		os.write(control, struct.pack("<BBHHhBBHHIIHH", 0, counter[0], 26, 0xd5, 0, 16, 2, 0, 0, 0, 0, len(data), 0))
+		end = time.monotonic() + 2
+		while (rest := end - time.monotonic()) > 0:
+			if select.select([control], [], [], rest)[0]:
+				a = os.read(control, RING)
+				if len(a) >= 8 and struct.unpack_from("<H", a, 4)[0] == 0xd5:
+					status = struct.unpack_from("<h", a, 6)[0]
+					if status:
+						raise OSError("AoC rejects: status %d" % status)
+					return
+		raise OSError("AoC does not answer")
+	finally:
+		for fd in channel.values():
+			os.close(fd)
+
+
+class Volume(threading.Thread):
+	"""Volume control of PulseAudio as gain 0..1 (Android gives Waves the volume of the loudest stream)"""
+
+	def __init__(self, changed):
+		super().__init__(daemon=True)
+		self.changed, self.value, self.uid, self.sub = changed, 1.0, None, None
+		self.renew = threading.Event()
+
+	def pactl(self, *a, **kw):
+		return subprocess.Popen(["setpriv", "--reuid=%d" % self.uid, "--regid=%d" % self.uid, "--clear-groups", "pactl",
+					 "--server=unix:/run/user/%d/pulse/native" % self.uid, *a], stdin=subprocess.DEVNULL,
+					stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+					env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, **kw)
+
+	@staticmethod
+	def active_user():
+		def lc(*a):
+			return subprocess.run(["loginctl", *a, "--value"], capture_output=True, text=True).stdout.strip()
+		s = lc("show-seat", "seat0", "-p", "ActiveSession")
+		u = lc("show-session", s, "-p", "User") if s else ""
+		return int(u) if u.isdigit() and glob.glob("/run/user/%s/pulse/native" % u) else None
+
+	def recheck(self):
+		"""after a channel was opened: does PulseAudio belong to somebody else now (login screen -> session)?"""
+		self.renew.set()
+
+	def read(self):
+		for z in self.pactl("get-sink-volume", SINK).communicate()[0].splitlines():
+			if " / " in z and z.lstrip().startswith("Volume:"):
+				# "front-left: 65536 / 100% / 0.00 dB, ...": loudest channel; above 100 % counts as 100 %
+				db = [t.rsplit("/", 1)[-1].replace("dB", "").strip() for t in z.split(",")]
+				return min(1.0, max(10 ** (float(d) / 20) if d != "-inf" else 0.0 for d in db))
+		return None
+
+	def update(self):
+		w = self.read()
+		if w is not None and abs(w - self.value) > 0.0005:
+			self.value = w
+			self.changed()
+
+	def watcher(self):
+		while True:
+			self.renew.wait()
+			self.renew.clear()
+			u = self.active_user()
+			if u != self.uid or self.sub is None:
+				self.uid = u
+				if self.sub:
+					self.sub.terminate()
+				else:
+					self.go.set()
+
+	def run(self):
+		self.go = threading.Event()
+		threading.Thread(target=self.watcher, daemon=True).start()
+		self.renew.set()
+		while True:
+			self.go.clear()
+			if self.uid is None:
+				self.go.wait()		# the next channel that is opened starts the search again
+				continue
+			self.sub = self.pactl("subscribe", bufsize=1)
+			self.update()
+			for z in self.sub.stdout:
+				if " on sink #" in z:
+					self.update()
+			self.sub.wait()
+			self.sub = None
+			time.sleep(1)
+			self.uid = self.active_user()
+
+
+class Rotation(threading.Thread):
+	"""Screen rotation of the shell (wl_output.geometry) in Android's counting 0/90/180/270
+
+	Android's AudioService passes it as "rotation" to the HAL and that passes it to Waves. Measured 2026-12-17: at 270 the
+	coefficients swap left and right, at 0, 90 and 180 they do not. The connection only waits for events, it asks nothing."""
+
+	# wl_output.transform 90 = left edge on top = Android ROTATION_270
+	ANDROID = {0: 0, 1: 270, 2: 180, 3: 90, 4: 0, 5: 270, 6: 180, 7: 90}
+
+	def __init__(self, changed):
+		super().__init__(daemon=True)
+		self.changed, self.value, self.renew = changed, 0, threading.Event()
+
+	def set(self, value):
+		if value != self.value:
+			self.value = value
+			self.changed()
+
+	def listen(self, uid):
+		for path in sorted(glob.glob("/run/user/%d/wayland-*" % uid)):
+			if not path.endswith(".lock"):
+				break
+		else:
+			return
+		with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as s:
+			s.connect(path)
+			s.sendall(struct.pack("<III", 1, 12 << 16 | 1, 2))		# wl_display.get_registry -> 2
+			buf, bound = b"", False
+			while d := s.recv(65536):
+				buf += d
+				while len(buf) >= 8:
+					obj, head = struct.unpack_from("<II", buf)
+					n = head >> 16
+					if n < 8:
+						raise OSError("Wayland: invalid message")
+					if len(buf) < n:
+						break
+					a, buf, op = buf[8:n], buf[n:], head & 0xffff
+					if obj == 1 and op == 0:
+						raise OSError("Wayland: " + a[12:].rstrip(b"\0").decode(errors="replace"))
+					if obj == 2 and op == 0 and not bound:		# wl_registry.global
+						name, l = struct.unpack_from("<II", a)
+						if a[8:8 + l] == b"wl_output\0":		# built-in display = first output
+							t = b"wl_output\0".ljust(12, b"\0")
+							s.sendall(struct.pack("<IIII", 2, 36 << 16, name, 10) + t + struct.pack("<II", 1, 3))
+							bound = True
+					elif obj == 3 and op == 0:				# wl_output.geometry: rotation last
+						self.set(self.ANDROID.get(struct.unpack_from("<i", a, len(a) - 4)[0], 0))
+
+	def run(self):
+		while True:
+			self.renew.wait()
+			self.renew.clear()
+			u = Volume.active_user()
+			if u is None:
+				continue		# the next channel that is opened starts the search again
+			try:
+				self.listen(u)	# returns when the session ends
+			except (OSError, struct.error) as e:
+				print("rotation: %s" % e, flush=True)
+			self.set(0)
+
+
+class Service:
+	def __init__(self):
+		self.opened, self.cache, self.last = set(), {}, None
+		self.r, self.w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+		self.volume = Volume(lambda: os.write(self.w, b"l"))
+		self.rotation = Rotation(lambda: os.write(self.w, b"d"))
+
+	def apply(self, reason):
+		# Android's waves_config.ini: speaker with mode 0/1 = music, call and earpiece = "Speaker Safe"
+		mode = 2 if CALL in self.opened else 0
+		# the AoC does not regulate the call volume through PulseAudio
+		k = (1.0 if mode else round(self.volume.value, 3), self.rotation.value, SPEAKER, mode)
+		try:
+			if k not in self.cache:
+				if len(self.cache) > 200:
+					self.cache.clear()
+				self.cache[k] = compute(*k)
+			send(self.cache[k])
+		except (OSError, subprocess.SubprocessError) as e:
+			print("%s: %s" % (reason, e), flush=True)
+			return
+		if k != self.last:
+			self.last = k
+			print("%s: tuning %s, volume %.3f, rotation %d" % (reason, "call" if mode else "music", k[0], k[1]),
+			      flush=True)
+
+	def loop(self):
+		libc = ctypes.CDLL(None, use_errno=True)
+		i = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+		if i < 0 or libc.inotify_add_watch(i, b"/dev/snd", IN_OPEN | IN_CLOSE) < 0:
+			raise OSError(ctypes.get_errno(), "inotify /dev/snd")
+		for k in (MUSIC, CALL):	# already open before the service ran?
+			try:
+				with open("/proc/asound/card0/pcm%sp/sub0/status" % k[6:-1]) as f:
+					if f.read().strip() != "closed":
+						self.opened.add(k)
+			except OSError:
+				pass
+		self.volume.start()
+		self.rotation.start()
+		self.rotation.renew.set()
+		compute(1.0, 0, SPEAKER, 0)	# reports missing files right at the start
+		if self.opened:
+			self.apply("start")
+		while True:
+			ready = select.select([i, self.r], [], [])[0]
+			if i in ready:
+				d, o, do_send = os.read(i, 65536), 0, False
+				while o < len(d):
+					_, mask, _, n = struct.unpack_from("<iIII", d, o)
+					name = d[o + 16:o + 16 + n].rstrip(b"\0").decode()
+					o += 16 + n
+					if name not in (MUSIC, CALL):
+						continue
+					if mask & IN_OPEN:
+						self.opened.add(name)
+						do_send = True
+					else:
+						self.opened.discard(name)
+						do_send |= name == CALL and bool(self.opened)
+				if do_send:
+					self.apply("channel open")
+					self.volume.recheck()
+					self.rotation.renew.set()
+			if self.r in ready:
+				time.sleep(0.05)	# merge dragging the slider
+				os.read(self.r, 4096)
+				if self.opened:
+					self.apply("volume or rotation")
+
+
+if __name__ == "__main__":
+	a = sys.argv[1:]
+	if a[:1] == ["service"]:
+		Service().loop()
+	elif a[:1] == ["once"]:
+		v = a[1:] + ["1.0", "0", "2", "0"][len(a) - 1:]
+		d = compute(float(v[0]), *v[1:])
+		send(d)
+		print("%d bytes sent" % len(d))
+	else:
+		sys.exit(__doc__)

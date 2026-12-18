@@ -1,0 +1,4 @@
+# AoC sound card: own PulseAudio profile (speaker PCM 0, microphone PCM 8)
+SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="googleaocsndcar", ENV{PULSE_PROFILE_SET}="google-oriole-aoc.conf"
+# ... and visible only after the speaker calibration (oriole-audio creates the marker and triggers "change")
+SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="googleaocsndcar", TEST!="/run/oriole-audio-ready", ENV{PULSE_IGNORE}="1"
