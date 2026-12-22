@@ -99,15 +99,28 @@ sleep 1
 # write CAL_* most significant byte first, play silence, CAL_SET_STATUS 2 = accepted.
 # Android's gain (17) only if the calibration of both amplifiers is confirmed, else 10.
 CAL=/var/lib/oriole/lautsprecher.cal
-if [ ! -s "$CAL" ] && [ -e /dev/disk/by-partlabel/persist ]; then
+PERSIST=/dev/disk/by-partlabel/persist
+# Copy the calibration once, never writing to persist. The fingerprint service has persist mounted read-write in its own
+# mount namespace; the kernel then refuses a second, read-only mount. debugfs reads the file without mounting.
+fetch_cal() {
+	[ ! -s "$CAL" ] && [ -e "$PERSIST" ] || return 0
+	mkdir -p "$(dirname "$CAL")"
 	m=$(mktemp -d)
-	if mount -o ro,noload /dev/disk/by-partlabel/persist "$m"; then
-		mkdir -p /var/lib/oriole
-		cp "$m"/audio/speaker.cal "$CAL.neu" && mv "$CAL.neu" "$CAL"
+	if mount -o ro,noload "$PERSIST" "$m" >/dev/null 2>&1; then
+		cp "$m"/audio/speaker.cal "$CAL.new" 2>/dev/null
 		umount "$m"
+	else
+		debugfs -R "dump /audio/speaker.cal $CAL.new" "$PERSIST" >/dev/null 2>&1
 	fi
+	if [ -s "$CAL.new" ]; then
+		chmod 644 "$CAL.new" && mv "$CAL.new" "$CAL"
+	else
+		echo "oriole-audio: could not read audio/speaker.cal from persist" >&2
+	fi
+	rm -f "$CAL.new"
 	rmdir "$m" 2>/dev/null
-fi
+}
+fetch_cal
 be() { printf '0x%02x,0x%02x,0x%02x,0x%02x' $(($1 >> 24 & 255)) $(($1 >> 16 & 255)) $(($1 >> 8 & 255)) $(($1 & 255)); }
 cal_c() { set_c "$1 DSP1 Protection cd CAL_R" "$(be "$2")"
 	set_c "$1 DSP1 Protection cd CAL_STATUS" "$(be "$3")"

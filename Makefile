@@ -35,3 +35,4 @@ check:
 	for f in src/oriole-speaker-tuning src/voice_tuning.py tests/*.py; do \
 		python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' $$f || exit 1; done
 	python3 -B tests/test_voice_tuning.py
+	python3 -B tests/test_factory_calibration.py

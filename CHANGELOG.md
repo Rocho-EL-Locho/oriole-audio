@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1 (2026-12-22)
+
+- The factory calibration of the speakers is found again on a freshly installed system. It is copied once from the
+  partition `persist`; if the fingerprint service had `persist` mounted already, the kernel refused the second mount and
+  the speakers stayed without calibration and at gain 10 instead of 17 (about 6.5 dB quieter, also on speakerphone).
+  `debugfs` now reads the file in that case, as the vibration motor and the sensors already do. New dependency:
+  `e2fsprogs-extra`. Installations that already had the copy were not affected.
+
 ## 1.0.0 (2026-12-18)
 
 First release as a separate repository. The audio services moved out of the device package

@@ -21,7 +21,8 @@ CS35L41 amplifiers, the card id `googleaocsndcar`). It is of no use on other dev
 **oriole-audio** (`oriole-audio.service`, one-shot) brings up the sound card: loads the AoC modules and firmware, waits
 for the card, routes the mixer like Android's `mixer_paths.xml` (TDM slots, DSP sources, DRE, microphone route and
 gain), loads Google's CSPL protection/tuning firmware into the CS35L41 amplifier DSPs, applies the factory calibration
-(`persist/audio/speaker.cal`) and sets Android's amplifier gain (17 if both amplifiers confirm the calibration, else 10).
+(`persist/audio/speaker.cal`, copied once to `/var/lib/oriole/lautsprecher.cal`) and sets Android's amplifier gain (17 if both
+amplifiers confirm the calibration, else 10). `journalctl -u oriole-audio` names both.
 Afterwards it creates the marker `/run/oriole-audio-ready`; the udev rule hides the card from PulseAudio until then, so
 nothing plays before the amplifiers are calibrated. Needs the package `firmware-google-oriole-audio` (not part of this
 repository).
@@ -84,7 +85,7 @@ Installed files:
 | `config/91-oriole-pulse.rules` | `/usr/lib/udev/rules.d/91-oriole-pulse.rules` |
 | `config/90-oriole-48k.conf` | `/etc/pulse/daemon.conf.d/90-oriole-48k.conf` |
 
-Runtime dependencies: `python3`, `setpriv`, `pulseaudio-utils` (`pactl`), `alsa-utils` (`amixer`, `aplay`), `udev`.
+Runtime dependencies: `python3`, `setpriv`, `pulseaudio-utils` (`pactl`), `alsa-utils` (`amixer`, `aplay`), `e2fsprogs-extra` (`debugfs`), `udev`.
 
 ## Documentation
 
